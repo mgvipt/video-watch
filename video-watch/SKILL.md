@@ -40,7 +40,7 @@ Pass the language actually spoken (`en`, `uk`, `ru`, `de`…) when you can tell 
 | `--start 30 --end 90` | long video, only one part matters |
 | `--max-frames 150` | long video in full |
 | `--no-transcript` | picture only |
-| `--cookies-from-browser chrome` | private post; only after the user agrees, because it reads their browser login |
+| `--cookies-from-browser chrome` | private post or YouTube "not a bot"; only after the user agrees, because it reads their browser login. The signed-in profile is found automatically |
 
 A one-minute reel takes about 30 seconds to 2 minutes; speech recognition is the slow part.
 
@@ -98,9 +98,35 @@ Switch to this mode when the user says "make a skill from this video", "turn thi
 
 The skill describes the method, not the author's material: no copied footage, thumbnails or long verbatim quotes. Credit the source video in the Source section.
 
+## YouTube blocks the download
+
+YouTube often answers "Sign in to confirm you're not a bot", especially on home and VPN connections. The script already does the safe part on its own: picks the newest yt-dlp on the machine (an old pip copy often shadows a fresh Homebrew one), adds the JS-challenge solver (`--remote-components ejs:github`, needs `deno`; `setup.sh --install` adds it), and retries with other YouTube clients (`web_safari`, `tv`, `mweb`, `web_embedded`). A failed subtitle download (HTTP 429) no longer cancels the video: speech then comes from whisper.
+
+If it still exits with code 3 ("YouTube is blocking the download"), go down this list and stop at the first step that works. Tell the user in one line which step you used.
+
+0. **Browser login.** Ask the user first: "Can I use your YouTube login from Chrome to download this video?" On a yes, rerun with `--cookies-from-browser chrome` (or `brave`, `edge`, `chromium`, `firefox`, `safari`). The script finds the profile that is signed in to YouTube by itself, because the Default profile is often not the one. Cookie values go only to yt-dlp on this computer.
+1. **Gemini, if the user has it.** Gemini accepts a public YouTube URL directly as `fileData.fileUri`, so Google fetches the video and no download is needed. Only if the user already has a Gemini API key or a Gemini tool; do not ask them to buy one for this.
+2. **Browser route, no download.** If a browser tool is available (Claude in Chrome or similar), open the video in the user's browser and run this in the page:
+
+```js
+const p = document.querySelector('#movie_player').getPlayerResponse();
+const t = p.captions?.playerCaptionsTracklistRenderer?.captionTracks || [];
+const j = await (await fetch(t[0].baseUrl + '&fmt=json3')).json();
+window.__tx = j.events.filter(e => e.segs).map(e => {
+  const s = Math.floor(e.tStartMs / 1000);
+  return `[${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}] ` + e.segs.map(x => x.utf8).join('');
+}).join('\n');
+[p.videoDetails.title, p.videoDetails.lengthSeconds, t.map(x => x.languageCode).join(','), window.__tx.length]
+```
+
+   Pick the track in the spoken language (`t.find(x => x.languageCode === 'uk')`). If the tool truncates long output, read `window.__tx` in slices of about 3,000 characters. For the picture: pause and mute the video (`v = document.querySelector('video'); v.muted = true; v.pause()`), set `v.currentTime = <second>` for each key moment and take a screenshot; zoom into on-screen text and prompts. The description is in `p.videoDetails.shortDescription`. Close the tab when done.
+3. **File from the user.** If nothing above works, ask the user to download the video themselves and give you the file path.
+
+Never describe a video from its title, thumbnail or caption alone. If you could not watch it, say so.
+
 ## When something fails
 
-- Download failed → update yt-dlp once (`brew upgrade yt-dlp` or `pip install -U yt-dlp`) and retry. Instagram sometimes needs a login: ask about `--cookies-from-browser`.
+- Download failed → update yt-dlp once (`brew upgrade yt-dlp` or `pip install -U yt-dlp`) and retry. Instagram sometimes needs a login: ask about `--cookies-from-browser`. YouTube exit code 3 → see "YouTube blocks the download".
 - Transcript is nonsense → rerun with the correct `--lang`.
 - Never delete the user's analysis folders unless asked.
 

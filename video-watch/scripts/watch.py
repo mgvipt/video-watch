@@ -62,12 +62,94 @@ def whisper_bin():
     return None
 
 
+SUB_LANGS = "en,uk,ru,de,es,fr,pl,en-orig,uk-orig,ru-orig"
+UPDATE_HELP = ("Tip: update yt-dlp once (brew upgrade yt-dlp | pip install -U yt-dlp) and retry; "
+               "private posts need --cookies-from-browser (ask the user first)")
+NEED_COOKIES = ("  0) Ask the user, then retry with --cookies-from-browser chrome: the signed-in "
+                "profile is found automatically.\n")
+BLOCKED_HELP = ("[watch] YouTube is blocking the download ('not a bot'). In order:\n{cookies}"
+                "  1) Gemini: a YouTube URL can be passed to Gemini directly, no download needed.\n"
+                "  2) Browser: open the video, read the auto-captions with timecodes and take "
+                "screenshots of key seconds (see 'YouTube blocks the download' in SKILL.md).")
+
+
+YT_RE = re.compile(r"(?:^|//)(?:www\.|m\.|music\.)?(?:youtube\.com|youtu\.be)/", re.I)
+BOT_RE = re.compile(r"not a bot|Sign in to confirm|page needs to be reloaded|HTTP Error 403", re.I)
+YT_CLIENTS = [None, "web_safari", "tv", "mweb", "web_embedded"]   # None = yt-dlp default
+EXIT_BLOCKED = 3
+
+
+def _ver(cmd):
+    r = run(cmd + ["--version"])
+    return r.stdout.strip() if r.returncode == 0 else ""
+
+
 def ytdlp_cmd():
+    """Newest yt-dlp on the machine. An old pip copy often shadows a fresh brew one."""
+    cands = []
     if shutil.which("yt-dlp"):
-        return ["yt-dlp"]
-    if run([sys.executable, "-m", "yt_dlp", "--version"]).returncode == 0:
-        return [sys.executable, "-m", "yt_dlp"]
-    sys.exit("[watch] yt-dlp not found. Install: brew install yt-dlp | pip install -U yt-dlp")
+        cands.append([shutil.which("yt-dlp")])
+    for g in ("/opt/homebrew/Cellar/yt-dlp/*/bin/yt-dlp", "/usr/local/Cellar/yt-dlp/*/bin/yt-dlp",
+              str(Path.home() / ".local/bin/yt-dlp")):
+        cands += [[p] for p in sorted(map(str, Path("/").glob(g.lstrip("/"))))]
+    cands.append([sys.executable, "-m", "yt_dlp"])
+    best, best_v = None, ""
+    for c in cands:
+        v = _ver(c)
+        if v and v > best_v:          # versions are dates YYYY.MM.DD, string compare works
+            best, best_v = c, v
+    if not best:
+        sys.exit("[watch] yt-dlp not found. Install: brew install yt-dlp | pip install -U yt-dlp")
+    print(f"[watch] yt-dlp {best_v}: {' '.join(best)}", file=sys.stderr)
+    return best
+
+
+def _chrome_roots():
+    h = Path.home()
+    return {"chrome": [h / "Library/Application Support/Google/Chrome", h / ".config/google-chrome",
+                       h / "AppData/Local/Google/Chrome/User Data"],
+            "brave": [h / "Library/Application Support/BraveSoftware/Brave-Browser",
+                      h / ".config/BraveSoftware/Brave-Browser"],
+            "edge": [h / "Library/Application Support/Microsoft Edge", h / ".config/microsoft-edge"],
+            "chromium": [h / "Library/Application Support/Chromium", h / ".config/chromium"]}
+
+
+def logged_in_profile(browser, domain="youtube.com"):
+    """Chromium profile where the user is signed in to `domain` (newest cookies first).
+    Reads only cookie NAMES to find the profile; values stay with yt-dlp."""
+    import sqlite3
+    found = []
+    for root in _chrome_roots().get(browser, []):
+        if not root.is_dir():
+            continue
+        for prof in root.iterdir():
+            for db in (prof / "Cookies", prof / "Network/Cookies"):
+                if not db.is_file():
+                    continue
+                try:
+                    con = sqlite3.connect(f"file:{db}?immutable=1", uri=True)
+                    n = con.execute("select count(*) from cookies where host_key like ? and name in "
+                                    "('SAPISID','__Secure-3PSID','LOGIN_INFO','sessionid')",
+                                    (f"%{domain}",)).fetchone()[0]
+                    con.close()
+                except Exception:
+                    n = 0
+                if n:
+                    found.append((db.stat().st_mtime, prof.name))
+    return max(found)[1] if found else None
+
+
+def resolve_cookies(arg, src):
+    """'chrome' -> 'chrome:Profile 1' when the default profile is not signed in."""
+    if not arg or ":" in arg or arg not in _chrome_roots():
+        return arg
+    dom = "youtube.com" if YT_RE.search(src) else re.sub(r"^https?://(www\.)?([^/]+).*", r"\2", src)
+    prof = logged_in_profile(arg, dom)
+    if prof:
+        print(f"[watch] cookies: {arg} profile «{prof}» (signed in to {dom})", file=sys.stderr)
+        return f"{arg}:{prof}"
+    print(f"[watch] no {arg} profile is signed in to {dom}; using the default one", file=sys.stderr)
+    return arg
 
 
 def download(src, work, cookies_browser):
@@ -76,19 +158,39 @@ def download(src, work, cookies_browser):
         dst = work / ("source" + p.suffix)
         shutil.copy2(p, dst)
         return dst, {}
-    cmd = [*ytdlp_cmd(), "-f", "bv*[height<=1920]+ba/b", "--merge-output-format", "mp4",
-           "--write-info-json", "--write-subs", "--write-auto-subs",
-           "--sub-langs", "en,uk,ru,de,es,fr,pl,en-orig,uk-orig,ru-orig",
-           "--sub-format", "vtt/best", "--convert-subs", "srt", "--no-playlist",
-           "-o", str(work / "source.%(ext)s")]
-    if cookies_browser:
-        cmd += ["--cookies-from-browser", cookies_browser]
-    r = run(cmd + ["--", src])
+    y = ytdlp_cmd()
+    base = [*y, "-f", "bv*[height<=1920]+ba/b", "--merge-output-format", "mp4",
+            "--write-info-json", "--write-subs", "--write-auto-subs",
+            "--sub-langs", SUB_LANGS,
+            "--sub-format", "vtt/best", "--convert-subs", "srt", "--no-playlist", "--no-update",
+            "--ignore-errors",   # a failed subtitle (429) must not cancel the video itself
+            "-o", str(work / "source.%(ext)s")]
+    youtube = bool(YT_RE.search(src))
+    if youtube and "--remote-components" in run(y + ["--help"]).stdout:
+        base += ["--remote-components", "ejs:github"]   # solver for YouTube JS challenges
+    cookies = resolve_cookies(cookies_browser, src)
+    if cookies:
+        base += ["--cookies-from-browser", cookies]
+    r, blocked = None, False
+    for client in (YT_CLIENTS if youtube else [None]):
+        cmd = base + (["--extractor-args", f"youtube:player_client={client}"] if client else [])
+        if client:
+            print(f"[watch] YouTube refused, trying player_client={client}...", file=sys.stderr)
+        r = run(cmd + ["--", src])
+        vids = [f for f in work.glob("source.*") if f.suffix in (".mp4", ".mkv", ".webm", ".mov")]
+        if vids:
+            break
+        blocked = bool(BOT_RE.search(r.stderr or ""))
+        if not blocked:
+            break
     vids = [f for f in work.glob("source.*") if f.suffix in (".mp4", ".mkv", ".webm", ".mov")]
     if not vids:
-        tail = (r.stderr or "").strip().splitlines()[-3:]
-        sys.exit("[watch] download failed:\n" + "\n".join(tail) +
-                 "\nTip: update yt-dlp once and retry; private posts need --cookies-from-browser (ask the user first)")
+        tail = (r.stderr or "").strip().splitlines()[-2:]
+        print("[watch] download failed:\n" + "\n".join(tail), file=sys.stderr)
+        if blocked:
+            print(BLOCKED_HELP.format(cookies="" if cookies else NEED_COOKIES), file=sys.stderr)
+            sys.exit(EXIT_BLOCKED)
+        sys.exit(UPDATE_HELP)
     info = {}
     ij = work / "source.info.json"
     if ij.exists():
@@ -242,7 +344,8 @@ def main():
     need("ffprobe")
 
     stamp = datetime.datetime.now().strftime("%Y-%m-%d_%H%M")
-    slug = re.sub(r"[^A-Za-z0-9_-]+", "-", a.source.rstrip("/").split("/")[-1].split("?")[0])[:40] or "video"
+    vid = re.search(r"(?:[?&]v=|youtu\.be/|/shorts/|/reel/|/video/)([A-Za-z0-9_-]{6,})", a.source)
+    slug = vid.group(1) if vid else re.sub(r"[^A-Za-z0-9_-]+", "-", a.source.rstrip("/").split("/")[-1].split("?")[0])[:40] or "video"
     work = Path(a.out).expanduser() / f"{stamp}_{slug}"
     (work / "frames").mkdir(parents=True, exist_ok=True)
     print(f"[watch] folder: {work}", file=sys.stderr)

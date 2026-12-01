@@ -15,6 +15,7 @@ check() {
   for b in ffmpeg ffprobe yt-dlp; do
     if have "$b"; then echo "OK      $b"; else echo "MISSING $b"; ok=0; fi
   done
+  if have deno; then echo "OK      deno (YouTube JS challenges)"; else echo "MISSING deno (optional: helps when YouTube blocks downloads)"; fi
   if have whisper-cli || have whisper-cpp; then echo "OK      whisper.cpp"; else echo "MISSING whisper.cpp (speech recognition)"; fi
   local m=""
   for d in "$MODEL_DIR" "$HOME/.cache/whisper" /opt/homebrew/share/whisper-cpp /usr/local/share/whisper-cpp; do
@@ -29,7 +30,7 @@ check() {
 install() {
   if [ "$(uname)" = "Darwin" ]; then
     have brew || { echo "Homebrew is required: https://brew.sh"; exit 2; }
-    for p in ffmpeg yt-dlp whisper-cpp; do brew list "$p" >/dev/null 2>&1 || brew install "$p"; done
+    for p in ffmpeg yt-dlp whisper-cpp deno; do brew list "$p" >/dev/null 2>&1 || brew install "$p"; done
   elif have apt-get; then
     echo "Needs sudo: sudo apt-get install -y ffmpeg python3-pip && pip install -U --user yt-dlp faster-whisper"
     exit 2
